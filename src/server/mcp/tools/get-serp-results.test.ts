@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getSerpResultsTool } from "./get-serp-results";
+import { AppError } from "@/server/lib/errors";
+import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import { makeToolContext, textContent } from "./tool-test-support";
 import type * as r2CacheModule from "@/server/lib/r2-cache";
 
@@ -111,4 +113,83 @@ describe("get_serp_results", () => {
       expect.objectContaining({ device: "mobile" }),
     );
   });
+});
+
+it("keeps successful SERPs cached and reports a failed keyword without retrying or claiming an unknown charge is free", async () => {
+  mocks.cache.clear();
+  mocks.getProjectForOrganization.mockResolvedValue({
+    id: "project_1",
+    locationCode: 2840,
+    languageCode: "en",
+  });
+  const batch = vi.fn().mockResolvedValue([
+    {
+      status: "fulfilled",
+      value: [
+        {
+          type: "organic",
+          rank_absolute: 1,
+          rank_group: 1,
+          title: "Result",
+          url: "https://example.com/",
+          domain: "example.com",
+        },
+      ],
+    },
+    {
+      status: "rejected",
+      reason: new AppError("UPSTREAM_UNAVAILABLE", "Internal SE Server Error."),
+    },
+    {
+      status: "rejected",
+      reason: new DataforseoChargedTaskError(
+        "Internal SE Server Error.",
+        {
+          path: ["serp", "google", "organic", "live", "advanced"],
+          costUsd: 0.002,
+        },
+        false,
+        "UPSTREAM_UNAVAILABLE",
+      ),
+    },
+  ]);
+  mocks.createDataforseoClient.mockReturnValue({ serp: { liveBatch: batch } });
+  const args = {
+    projectId: "project_1",
+    queries: [
+      { keyword: "success" },
+      { keyword: "failed" },
+      { keyword: "charged failure" },
+    ],
+    depth: 10,
+  };
+  const result = await getSerpResultsTool.handler(args, toolContext);
+  expect(result.structuredContent?.results).toMatchObject([
+    { keyword: "success", ok: true, items: [{ url: "https://example.com/" }] },
+    {
+      keyword: "failed",
+      ok: false,
+      errorCode: "UPSTREAM_UNAVAILABLE",
+      retryable: true,
+      retryAfterSeconds: null,
+      providerCostUsd: null,
+    },
+    {
+      keyword: "charged failure",
+      ok: false,
+      errorCode: "UPSTREAM_UNAVAILABLE",
+      retryable: true,
+      retryAfterSeconds: null,
+      providerCostUsd: 0.002,
+    },
+  ]);
+  expect(batch).toHaveBeenCalledTimes(1);
+  const cached = await getSerpResultsTool.handler(
+    { projectId: "project_1", queries: [{ keyword: "success" }], depth: 10 },
+    toolContext,
+  );
+  expect(cached.structuredContent?.results).toMatchObject([
+    { keyword: "success", ok: true },
+  ]);
+  expect(batch).toHaveBeenCalledTimes(1);
 });
