@@ -6,6 +6,9 @@ import { classifyAccessVerificationError } from "./accessTokenErrors";
 import { resolveSharedWorkspaceContext } from "./delegated";
 import type { EnsuredUserContext } from "./types";
 
+const SERVICE_TOKEN_USER_ID_PREFIX = "cloudflare-access-service-token:";
+const SERVICE_TOKEN_USER_EMAIL = "api-client@openseo.local";
+
 const jwksByTeamDomain = new Map<
   string,
   ReturnType<typeof createRemoteJWKSet>
@@ -89,6 +92,22 @@ export async function resolveCloudflareAccessContext(
 
   const userId = typeof payload.sub === "string" ? payload.sub : null;
   const userEmail = typeof payload.email === "string" ? payload.email : null;
+  // This optional binding is already present on the recovered self-hosted Worker.
+  const serviceTokenClientId = (
+    env as typeof env & { ACCESS_SERVICE_TOKEN_CLIENT_ID?: string }
+  ).ACCESS_SERVICE_TOKEN_CLIENT_ID?.trim();
+  const tokenClientId =
+    typeof payload.common_name === "string" ? payload.common_name : null;
+  if (
+    serviceTokenClientId &&
+    tokenClientId === serviceTokenClientId &&
+    payload.type === "app"
+  ) {
+    return resolveSharedWorkspaceContext(
+      `${SERVICE_TOKEN_USER_ID_PREFIX}${serviceTokenClientId}`,
+      SERVICE_TOKEN_USER_EMAIL,
+    );
+  }
 
   if (!userId || !userEmail) {
     throw new AppError("UNAUTHENTICATED");
