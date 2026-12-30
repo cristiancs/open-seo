@@ -92,7 +92,7 @@ const querySchema = z.object({
 });
 
 // Keep this server-only contract additive without changing the client/widget bundle.
-const billingReceiptSchema = z.object({
+const billingReceiptSchema = z.looseObject({
   source: z.enum(["provider", "cache", "not_called", "unknown"]),
   providerCostUsd: z.number().nonnegative().nullable(),
   creditsCharged: z.number().nonnegative().nullable(),
@@ -109,7 +109,7 @@ const outputSchema = serpSchema.extend({
   meta: serpSchema.shape.meta
     .unwrap()
     .extend({
-      billing: z.object({
+      billing: z.looseObject({
         providerCostUsd: z.number().nonnegative().nullable(),
         creditsCharged: z.number().nonnegative().nullable(),
         receipts: z.array(billingReceiptSchema),
