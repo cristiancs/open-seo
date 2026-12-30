@@ -1,3 +1,4 @@
+import type { SerpBillingReceipt } from "@/server/lib/dataforseo/metered-calls";
 /* eslint-disable max-lines */
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -142,7 +143,10 @@ import { dataforseoPricing } from "@/server/lib/dataforseo/pricing";
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import { AppError } from "@/server/lib/errors";
 import { fetchBacklinksSummary } from "@/server/lib/dataforseo/backlinks";
-import { fetchRankCheckSerp } from "@/server/lib/dataforseo/serp";
+import {
+  fetchRankCheckSerp,
+  fetchLiveSerp,
+} from "@/server/lib/dataforseo/serp";
 import { postAiTrackingTasks } from "@/server/lib/dataforseo/ai-tracking";
 
 const billingCustomer = {
@@ -189,6 +193,95 @@ function mockDataforseoResult(costUsd: number) {
 }
 
 describe("meterDataforseoCall", () => {
+  it("retains provider cost in selfhost and reports platform settlement as not applicable", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    vi.mocked(fetchLiveSerp).mockResolvedValue({
+      data: [],
+      billing: {
+        costUsd: 0.003,
+        path: ["v3", "serp", "google", "organic", "live", "advanced"],
+      },
+    });
+    const receipts: SerpBillingReceipt[] = [];
+    await createDataforseoClient(billingCustomer).serp.liveBatch(
+      [{ keyword: "test", locationCode: 2840, languageCode: "en" }],
+      receipts,
+    );
+    expect(receipts).toEqual([
+      {
+        source: "provider",
+        providerCostUsd: 0.003,
+        creditsCharged: null,
+        settlementStatus: "not_applicable",
+        settlementRef: null,
+      },
+    ]);
+    expect(finalizeMock).not.toHaveBeenCalled();
+  });
+
+  it("reports confirmed credits from actual provider cost rather than the estimate", async () => {
+    setupHostedMode();
+    mockMonthlyBalance(5000);
+    vi.mocked(fetchLiveSerp).mockResolvedValue({
+      data: [],
+      billing: {
+        costUsd: 0.003,
+        path: ["v3", "serp", "google", "organic", "live", "advanced"],
+      },
+    });
+    const receipts: SerpBillingReceipt[] = [];
+    await createDataforseoClient(billingCustomer).serp.liveBatch(
+      [{ keyword: "test", locationCode: 2840, languageCode: "en" }],
+      receipts,
+    );
+    expect(receipts).toMatchObject([
+      {
+        source: "provider",
+        providerCostUsd: 0.003,
+        creditsCharged: creditsForProviderUsd(0.003),
+        settlementStatus: "confirmed",
+      },
+    ]);
+    expect(receipts[0].settlementRef).toMatch(
+      /^autumn-lock-sha256:[0-9a-f]{64}$/,
+    );
+    expect(receipts[0].settlementRef).not.toContain("org_123");
+    expect(finalizeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves provider cost but leaves credits unknown when finalize fails", async () => {
+    vi.useFakeTimers();
+    try {
+      setupHostedMode();
+      mockMonthlyBalance(5000);
+      finalizeMock.mockRejectedValue(new Error("Status 503"));
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      vi.mocked(fetchLiveSerp).mockResolvedValue({
+        data: [],
+        billing: {
+          costUsd: 0.003,
+          path: ["v3", "serp", "google", "organic", "live", "advanced"],
+        },
+      });
+      const receipts: SerpBillingReceipt[] = [];
+      const pending = createDataforseoClient(billingCustomer).serp.liveBatch(
+        [{ keyword: "test", locationCode: 2840, languageCode: "en" }],
+        receipts,
+      );
+      await vi.runAllTimersAsync();
+      await pending;
+      expect(receipts).toMatchObject([
+        {
+          providerCostUsd: 0.003,
+          creditsCharged: null,
+          settlementStatus: "pending",
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("skips billing in non-hosted mode", async () => {
     isHostedServerAuthModeMock.mockResolvedValue(false);
     mockDataforseoResult(RAW_COST);

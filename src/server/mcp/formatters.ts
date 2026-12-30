@@ -10,6 +10,11 @@ type McpResponseMeta = {
   runId?: string;
   creditsCharged?: number;
   creditsRemaining?: number;
+  billing?: {
+    providerCostUsd: number | null;
+    creditsCharged: number | null;
+    receipts: unknown[];
+  };
 };
 
 // The generic overload preserves each tool's concrete structuredContent shape

@@ -1,3 +1,4 @@
+import type { SerpBillingReceipt } from "@/server/lib/dataforseo/metered-calls";
 import { waitUntil } from "cloudflare:workers";
 import { z } from "zod";
 import {
@@ -90,6 +91,33 @@ const querySchema = z.object({
     ),
 });
 
+// Keep this server-only contract additive without changing the client/widget bundle.
+const billingReceiptSchema = z.looseObject({
+  source: z.enum(["provider", "cache", "not_called", "unknown"]),
+  providerCostUsd: z.number().nonnegative().nullable(),
+  creditsCharged: z.number().nonnegative().nullable(),
+  settlementStatus: z.enum([
+    "confirmed",
+    "pending",
+    "not_applicable",
+    "not_required",
+    "unknown",
+  ]),
+  settlementRef: z.string().nullable(),
+});
+const outputSchema = serpSchema.extend({
+  meta: serpSchema.shape.meta
+    .unwrap()
+    .extend({
+      billing: z.looseObject({
+        providerCostUsd: z.number().nonnegative().nullable(),
+        creditsCharged: z.number().nonnegative().nullable(),
+        receipts: z.array(billingReceiptSchema),
+      }),
+    })
+    .optional(),
+});
+
 const inputSchema = {
   projectId: projectIdSchema,
   queries: z
@@ -118,9 +146,9 @@ export const getSerpResultsTool = {
   config: {
     title: "Get Google SERP results",
     description:
-      "Fetch live Google organic search results for 1-10 keywords. Use this to inspect who ranks for a query, verify competitors, compare SERPs across keywords, or gather source URLs before content planning. Returns the top `depth` result rows per keyword (default 20). `rank` counts every SERP element (ads, People Also Ask, ...); `organicRank` counts organic results only and matches rank tracker positions. Charges credits per keyword: ~5 each at the default depth 20, and each additional 10 of depth adds ~2.5. A keyword fetched in this project in the last 12 hours with the same market, device, and depth returns those rows again at no charge once the original call has finished, so if a response is lost, wait a minute and repeat the same call. Per-keyword errors don't fail the batch. Failed rows include errorCode, retryable, retryAfterSeconds (null when unavailable), and providerCostUsd (null when unknown; not proof of account settlement). Retry only failed keywords after the provider recovers; a new call may incur a new charge.",
+      "Fetch live Google organic search results for 1-10 keywords. Use this to inspect who ranks for a query, verify competitors, compare SERPs across keywords, or gather source URLs before content planning. Returns the top `depth` result rows per keyword (default 20). `rank` counts every SERP element (ads, People Also Ask, ...); `organicRank` counts organic results only and matches rank tracker positions. Charges credits per keyword: ~5 each at the default depth 20, and each additional 10 of depth adds ~2.5. A keyword fetched in this project in the last 12 hours with the same market, device, and depth returns those rows again at no charge once the original call has finished, so if a response is lost, wait a minute and repeat the same call. Per-keyword errors don't fail the batch. Failed rows include errorCode, retryable, retryAfterSeconds (null when unavailable), and providerCostUsd (null when unknown; not proof of account settlement). Retry only failed keywords after the provider recovers; a new call may incur a new charge. Billing metadata distinguishes provider-reported USD cost from confirmed platform-credit settlement. Cached responses report zero new cost; unknown values are null. Self-hosted deployments have no platform-credit settlement.",
     inputSchema,
-    outputSchema: serpSchema,
+    outputSchema,
     annotations: {
       readOnlyHint: false,
       openWorldHint: true,
@@ -187,21 +215,39 @@ export const getSerpResultsTool = {
     );
     // A batch that can't hold any credits rejects as a whole; report it on
     // each uncached query so cached ones still return.
+    const receipts: SerpBillingReceipt[] = [];
     const fetched =
       misses.length > 0
         ? await client.serp
-            .liveBatch(misses.map((miss) => miss.input))
+            .liveBatch(
+              misses.map((miss) => miss.input),
+              receipts,
+            )
             .catch((reason: unknown) =>
               misses.map(() => ({ status: "rejected" as const, reason })),
             )
         : [];
 
+    const unknownBilling: SerpBillingReceipt = {
+      source: "unknown",
+      providerCostUsd: null,
+      creditsCharged: null,
+      settlementStatus: "unknown",
+      settlementRef: null,
+    };
     const results = lookups.map((lookup) => {
       if (!lookup.ok) {
         return {
           keyword: lookup.keyword,
           ok: false as const,
           error: toolErrorMessage(lookup.error),
+          billing: {
+            source: "not_called" as const,
+            providerCostUsd: 0,
+            creditsCharged: 0,
+            settlementStatus: "not_required" as const,
+            settlementRef: null,
+          },
           ...failureDetails(lookup.error),
         };
       }
@@ -210,6 +256,13 @@ export const getSerpResultsTool = {
           keyword: lookup.keyword,
           ok: true as const,
           items: lookup.cachedItems,
+          billing: {
+            source: "cache" as const,
+            providerCostUsd: 0,
+            creditsCharged: 0,
+            settlementStatus: "not_required" as const,
+            settlementRef: null,
+          },
           ...lookup.scope,
         };
       }
@@ -220,6 +273,7 @@ export const getSerpResultsTool = {
           ok: false as const,
           error: toolErrorMessage(outcome.reason),
           ...failureDetails(outcome.reason),
+          billing: receipts[misses.indexOf(lookup)] ?? unknownBilling,
         };
       }
       // Trim noise — return only essentials per item.
@@ -250,6 +304,7 @@ export const getSerpResultsTool = {
         keyword: lookup.keyword,
         ok: true as const,
         items: trimmed,
+        billing: receipts[misses.indexOf(lookup)] ?? unknownBilling,
         ...lookup.scope,
       };
     });
@@ -272,13 +327,26 @@ export const getSerpResultsTool = {
         .join("\n\n") +
       `\n\n${okCount} of ${results.length} queries succeeded.`;
 
+    const billed = results.map((result) => result.billing);
+    const providerCostUsd = billed.every(
+      (item) => item.providerCostUsd !== null,
+    )
+      ? billed.reduce((sum, item) => sum + item.providerCostUsd!, 0)
+      : null;
+    const creditsCharged = billed.every((item) => item.creditsCharged !== null)
+      ? billed.reduce((sum, item) => sum + item.creditsCharged!, 0)
+      : null;
     return mcpResponse({
       text,
-      meta: buildProjectMeta(
-        context,
-        args.projectId,
-        `/p/${args.projectId}/keywords`,
-      ),
+      meta: {
+        ...buildProjectMeta(
+          context,
+          args.projectId,
+          `/p/${args.projectId}/keywords`,
+        ),
+        ...(creditsCharged !== null && { creditsCharged }),
+        billing: { providerCostUsd, creditsCharged, receipts: billed },
+      },
       structuredContent: { results },
     });
   }),
