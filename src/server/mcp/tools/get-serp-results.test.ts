@@ -1,3 +1,4 @@
+import type { SerpBillingReceipt } from "@/server/lib/dataforseo/metered-calls";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getSerpResultsTool } from "./get-serp-results";
 import { AppError } from "@/server/lib/errors";
@@ -64,6 +65,72 @@ describe("get_serp_results", () => {
     });
   });
 
+  it("returns provider cost and confirmed settlement separately, including partial failures", async () => {
+    mocks.createDataforseoClient.mockReturnValue({
+      serp: {
+        liveBatch: async (
+          _inputs: unknown[],
+          receipts: SerpBillingReceipt[],
+        ) => {
+          receipts.push(
+            {
+              source: "provider",
+              providerCostUsd: 0.006,
+              creditsCharged: 3,
+              settlementStatus: "confirmed",
+              settlementRef: "settled-receipt",
+            },
+            {
+              source: "unknown",
+              providerCostUsd: null,
+              creditsCharged: null,
+              settlementStatus: "pending",
+              settlementRef: "pending-receipt",
+            },
+          );
+          return [
+            {
+              status: "fulfilled",
+              value: [{ type: "organic", title: "Result" }],
+            },
+            {
+              status: "rejected",
+              reason: new AppError("UPSTREAM_UNAVAILABLE"),
+            },
+          ];
+        },
+      },
+    });
+    const result = await getSerpResultsTool.handler(
+      {
+        projectId: "project_1",
+        queries: [{ keyword: "success" }, { keyword: "failed" }],
+      },
+      toolContext,
+    );
+    expect(result.structuredContent?.results[0]).toMatchObject({
+      ok: true,
+      billing: {
+        providerCostUsd: 0.006,
+        creditsCharged: 3,
+        settlementStatus: "confirmed",
+        settlementRef: "settled-receipt",
+      },
+    });
+    expect(result.structuredContent?.results[1]).toMatchObject({
+      ok: false,
+      billing: {
+        providerCostUsd: null,
+        creditsCharged: null,
+        settlementStatus: "pending",
+      },
+    });
+    expect(result.structuredContent?.meta).toMatchObject({
+      billing: { providerCostUsd: null, creditsCharged: null },
+    });
+    expect(result.structuredContent?.meta).not.toHaveProperty("creditsCharged");
+  });
+
   it("crawls and returns rows to the requested depth", async () => {
     const live = mockLiveSerp(40);
 
@@ -92,7 +159,20 @@ describe("get_serp_results", () => {
     const repeat = await getSerpResultsTool.handler(args, toolContext);
 
     expect(live).toHaveBeenCalledTimes(1);
-    expect(repeat.structuredContent).toEqual(first.structuredContent);
+    const firstRow = first.structuredContent?.results[0];
+    if (!firstRow?.ok) throw new Error("Expected successful first response");
+    expect(repeat.structuredContent?.results[0]).toMatchObject({
+      ok: true,
+      items: firstRow.items,
+    });
+    expect(repeat.structuredContent?.meta).toMatchObject({
+      creditsCharged: 0,
+      billing: {
+        providerCostUsd: 0,
+        creditsCharged: 0,
+        receipts: [expect.objectContaining({ source: "cache" })],
+      },
+    });
   });
 
   it("fetches a mobile SERP separately from a saved desktop one", async () => {

@@ -1,3 +1,4 @@
+import { sha256Hex } from "@/server/lib/audit/ids";
 /* eslint-disable max-lines -- the org billing seam: customer lookup, credit gates, and credit holds with their settlement */
 import { env } from "cloudflare:workers";
 import type { EnsuredUserContext } from "@/middleware/ensure-user/types";
@@ -556,7 +557,11 @@ export async function settleUsageCredits(args: {
   creditFeature?: CreditFeature;
   /** Billed provider calls under this hold; empty when none was charged. */
   costs: Array<{ costUsd: number; path: string[] }>;
-}): Promise<void> {
+}): Promise<{
+  settled: boolean;
+  creditsCharged: number | null;
+  receiptRef: string;
+}> {
   const { customer, hold, creditFeature, costs } = args;
   let actualCredits = 0;
   let totalCostUsd = 0;
@@ -573,6 +578,7 @@ export async function settleUsageCredits(args: {
     totalCostUsd,
     estimatedCredits: hold.estimatedCredits,
   });
+  const receiptRef = `autumn-lock-sha256:${await sha256Hex(hold.lockId)}`;
   if (!landed) {
     console.error("[autumn] finalize failed", {
       organizationId: customer.organizationId,
@@ -581,9 +587,14 @@ export async function settleUsageCredits(args: {
       actual: actualCredits,
       error,
     });
-    return;
+    return { settled: false, creditsCharged: null, receiptRef };
   }
-  if (actualCredits <= 0) return;
+  const receipt = {
+    settled: true,
+    creditsCharged: actualCredits,
+    receiptRef,
+  };
+  if (actualCredits <= 0) return receipt;
 
   const onMonthly = hold.featureId === AUTUMN_SEO_DATA_BALANCE_FEATURE_ID;
   await captureCreditsConsumed(customer, {
@@ -605,6 +616,7 @@ export async function settleUsageCredits(args: {
       actual: actualCredits,
     });
   }
+  return receipt;
 }
 
 function captureCreditsConsumed(
